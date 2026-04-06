@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CodeLens</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header>
+  <div class="container">
+    <a href="/" class="logo">Code<span>Lens</span></a>
+    <nav>
+      <button class="active" data-view="search">Search</button>
+      <button data-view="scan">Scan</button>
+      <button data-view="projects">Projects</button>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- Search View -->
+  <section id="view-search">
+    <div class="search-section">
+      <div class="search-bar">
+        <input type="text" id="search-input" placeholder="Search your codebase..." autofocus>
+        <button id="search-btn">Search</button>
+      </div>
+      <div class="search-options">
+        <label>
+          Project:
+          <select id="project-filter">
+            <option value="">All projects</option>
+          </select>
+        </label>
+        <div class="toggle">
+          <input type="checkbox" id="build-context" checked>
+          <label for="build-context">Build LLM context</label>
+        </div>
+      </div>
+    </div>
+
+    <div id="search-results"></div>
+    <div id="context-output"></div>
+  </section>
+
+  <!-- Scan View -->
+  <section id="view-scan" style="display:none">
+    <h2 style="font-size:18px;margin-bottom:16px;">Index a Project</h2>
+    <div class="scan-section">
+      <div class="scan-input">
+        <input type="text" id="scan-path" placeholder="/absolute/path/to/project">
+        <button id="scan-btn">Scan</button>
+      </div>
+      <div class="search-options" style="margin-bottom:16px">
+        <div class="toggle">
+          <input type="checkbox" id="force-reindex">
+          <label for="force-reindex">Force full re-index</label>
+        </div>
+      </div>
+      <div id="scan-status"></div>
+    </div>
+  </section>
+
+  <!-- Projects View -->
+  <section id="view-projects" style="display:none">
+    <h2 style="font-size:18px;margin-bottom:16px;">Indexed Projects</h2>
+    <div id="projects-list"></div>
+  </section>
+
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  // ----------------------------------------------------------------
+  //  View switching
+  // ----------------------------------------------------------------
+  const navButtons = document.querySelectorAll("nav button");
+  const views = {
+    search: document.getElementById("view-search"),
+    scan: document.getElementById("view-scan"),
+    projects: document.getElementById("view-projects"),
+  };
+
+  navButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const view = btn.dataset.view;
+      navButtons.forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      Object.values(views).forEach((v) => (v.style.display = "none"));
+      views[view].style.display = "block";
+
+      if (view === "projects") loadProjects();
+    });
+  });
+
+  // ----------------------------------------------------------------
+  //  Project filter
+  // ----------------------------------------------------------------
+  const projectFilter = document.getElementById("project-filter");
+
+  async function loadProjectFilter() {
+    try {
+      const res = await fetch("/api/projects");
+      const data = await res.json();
+      projectFilter.innerHTML = '<option value="">All projects</option>';
+      for (const p of data.projects) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.name + " (" + (p.total_files || 0) + " files)";
+        projectFilter.appendChild(opt);
+      }
+    } catch (e) {
+      // Ignore - filter just stays at "All projects"
+    }
+  }
+
+  loadProjectFilter();
+
+  // ----------------------------------------------------------------
+  //  Search
+  // ----------------------------------------------------------------
+  const searchInput = document.getElementById("search-input");
+  const searchBtn = document.getElementById("search-btn");
+  const buildContextCheck = document.getElementById("build-context");
+  const searchResults = document.getElementById("search-results");
+  const contextOutput = document.getElementById("context-output");
+
+  searchBtn.addEventListener("click", doSearch);
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") doSearch();
+  });
+
+  async function doSearch() {
+    const query = searchInput.value.trim();
+    if (!query) return;
+
+    searchResults.innerHTML = '<div class="status info"><span class="spinner"></span>Searching...</div>';
+    contextOutput.innerHTML = "";
+
+    try {
+      // Run search
+      const projectId = projectFilter.value;
+      const params = new URLSearchParams({ q: query, limit: "25" });
+      if (projectId) params.set("project", projectId);
+
+      const res = await fetch("/api/search?" + params.toString());
+      const data = await res.json();
+
+      if (data.error) {
+        searchResults.innerHTML = '<div class="status error">' + escapeHtml(data.error) + "</div>";
+        return;
+      }
+
+      renderSearchResults(data);
+
+      // Build context if enabled
+      if (buildContextCheck.checked) {
+        contextOutput.innerHTML = '<div class="status info"><span class="spinner"></span>Building LLM context...</div>';
+
+        const ctxRes = await fetch("/api/context", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query,
+            projectId: projectId ? parseInt(projectId) : undefined,
+            maxTokens: 8000,
+            includeContent: true,
+          }),
+        });
+        const ctxData = await ctxRes.json();
+
+        if (ctxData.error) {
+          contextOutput.innerHTML = '<div class="status error">' + escapeHtml(ctxData.error) + "</div>";
+        } else {
+          renderContext(ctxData);
+        }
+      }
+    } catch (err) {
+      searchResults.innerHTML = '<div class="status error">Request failed: ' + escapeHtml(err.message) + "</div>";
+    }
+  }
+
+  function renderSearchResults(data) {
+    if (!data.results || data.results.length === 0) {
+      searchResults.innerHTML = '<div class="empty-state"><h3>No results found</h3><p>Try different search terms or index more projects.</p></div>';
+      return;
+    }
+
+    let html = '<div class="results-header"><h2>Search Results</h2><span class="stats">' + data.total + " files matched</span></div>";
+
+    for (const file of data.results) {
+      const imports = Array.isArray(file.imports) ? file.imports : [];
+      html += '<div class="result-card">';
+      html += '<div class="file-path">' + escapeHtml(file.relative_path) + "</div>";
+      html += '<div class="file-meta">';
+      if (file.language) {
+        html += '<span class="tag lang">' + escapeHtml(file.language) + "</span>";
+      }
+      html += '<span class="tag">' + file.line_count + " lines</span>";
+      html += '<span class="tag">' + formatBytes(file.size_bytes) + "</span>";
+      if (file.project_name) {
+        html += '<span class="tag">' + escapeHtml(file.project_name) + "</span>";
+      }
+      html += "</div>";
+      if (file.summary) {
+        html += '<div class="summary">' + escapeHtml(file.summary) + "</div>";
+      }
+      if (imports.length > 0) {
+        html += '<div class="imports">Imports: <span>' + imports.map(escapeHtml).join(", ") + "</span></div>";
+      }
+      html += "</div>";
+    }
+
+    searchResults.innerHTML = html;
+  }
+
+  function renderContext(ctx) {
+    let html = '<div class="context-panel">';
+    html += "<h2>Prepared LLM Context</h2>";
+
+    html += '<div class="context-stats">';
+    html += '<div class="context-stat"><div class="value">' + ctx.stats.files_included + '</div><div class="label">Files</div></div>';
+    html += '<div class="context-stat"><div class="value">' + ctx.stats.estimated_tokens.toLocaleString() + '</div><div class="label">Est. Tokens</div></div>';
+    html += '<div class="context-stat"><div class="value">' + ctx.stats.token_budget.toLocaleString() + '</div><div class="label">Budget</div></div>';
+    html += '<div class="context-stat"><div class="value">' + ctx.stats.files_considered + '</div><div class="label">Considered</div></div>';
+    html += "</div>";
+
+    if (ctx.files && ctx.files.length > 0) {
+      html += '<div class="context-files">';
+      for (const f of ctx.files) {
+        html += '<div class="context-file">';
+        html += '<span class="badge ' + (f.included_content ? "included" : "") + '">' + (f.included_content ? "content" : "meta") + "</span>";
+        html += '<span class="path">' + escapeHtml(f.path) + "</span>";
+        if (f.language) {
+          html += '<span class="badge">' + escapeHtml(f.language) + "</span>";
+        }
+        html += "</div>";
+      }
+      html += "</div>";
+    }
+
+    html += '<div class="prompt-preview">' + escapeHtml(ctx.prompt) + "</div>";
+    html += "</div>";
+
+    contextOutput.innerHTML = html;
+  }
+
+  // ----------------------------------------------------------------
+  //  Scan
+  // ----------------------------------------------------------------
+  const scanPathInput = document.getElementById("scan-path");
+  const scanBtn = document.getElementById("scan-btn");
+  const forceCheck = document.getElementById("force-reindex");
+  const scanStatus = document.getElementById("scan-status");
+
+  scanBtn.addEventListener("click", doScan);
+  scanPathInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") doScan();
+  });
+
+  async function doScan() {
+    const scanPath = scanPathInput.value.trim();
+    if (!scanPath) {
+      scanStatus.innerHTML = '<div class="status warning">Please enter a project path.</div>';
+      return;
+    }
+
+    scanBtn.disabled = true;
+    scanBtn.textContent = "Scanning...";
+    scanStatus.innerHTML = '<div class="status info"><span class="spinner"></span>Scanning in progress. This may take a moment for large projects...</div>';
+
+    try {
+      const res = await fetch("/api/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: scanPath,
+          force: forceCheck.checked,
+        }),
+      });
+      const data = await res.json();
+
+      if (data.error) {
+        scanStatus.innerHTML = '<div class="status error">' + escapeHtml(data.error) + "</div>";
+      } else {
+        let html = '<div class="status success">Scan complete for <strong>' + escapeHtml(data.project.name) + "</strong></div>";
+        html += '<div class="result-card" style="margin-top:12px">';
+        html += "<div><strong>Total files:</strong> " + data.totalFiles + "</div>";
+        html += "<div><strong>Added:</strong> " + data.stats.added + "</div>";
+        html += "<div><strong>Updated:</strong> " + data.stats.updated + "</div>";
+        html += "<div><strong>Removed:</strong> " + data.stats.removed + "</div>";
+        html += "<div><strong>Skipped (unchanged):</strong> " + data.stats.skipped + "</div>";
+        html += "</div>";
+        scanStatus.innerHTML = html;
+
+        // Refresh project filter
+        loadProjectFilter();
+      }
+    } catch (err) {
+      scanStatus.innerHTML = '<div class="status error">Scan failed: ' + escapeHtml(err.message) + "</div>";
+    } finally {
+      scanBtn.disabled = false;
+      scanBtn.textContent = "Scan";
+    }
+  }
+
+  // ----------------------------------------------------------------
+  //  Projects
+  // ----------------------------------------------------------------
+  const projectsList = document.getElementById("projects-list");
+
+  async function loadProjects() {
+    projectsList.innerHTML = '<div class="status info"><span class="spinner"></span>Loading projects...</div>';
+
+    try {
+      const res = await fetch("/api/projects");
+      const data = await res.json();
+
+      if (!data.projects || data.projects.length === 0) {
+        projectsList.innerHTML = '<div class="empty-state"><h3>No projects indexed</h3><p>Use the Scan tab to index a project directory.</p></div>';
+        return;
+      }
+
+      let html = '<div class="projects-list">';
+      for (const p of data.projects) {
+        html += '<div class="project-card">';
+        html += "<h3>" + escapeHtml(p.name) + "</h3>";
+        html += '<div class="path">' + escapeHtml(p.root_path) + "</div>";
+        html += '<div class="project-stats">';
+        html += "<span><strong>" + (p.total_files || 0) + "</strong> files</span>";
+        html += "<span><strong>" + formatBytes(p.total_bytes) + "</strong></span>";
+        html += "<span><strong>" + ((p.total_lines || 0)).toLocaleString() + "</strong> lines</span>";
+        html += "<span>Last scan: " + (p.last_scan || "never") + "</span>";
+        html += "</div>";
+        if (p.languages && p.languages.length > 0) {
+          html += '<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">';
+          for (const lang of p.languages.slice(0, 8)) {
+            html += '<span class="tag lang">' + escapeHtml(lang.language) + " (" + lang.file_count + ")</span>";
+          }
+          html += "</div>";
+        }
+        html += "</div>";
+      }
+      html += "</div>";
+      projectsList.innerHTML = html;
+    } catch (err) {
+      projectsList.innerHTML = '<div class="status error">Failed to load projects: ' + escapeHtml(err.message) + "</div>";
+    }
+  }
+
+  // ----------------------------------------------------------------
+  //  Utilities
+  // ----------------------------------------------------------------
+  function escapeHtml(str) {
+    if (!str) return "";
+    const div = document.createElement("div");
+    div.textContent = str;
+    return div.innerHTML;
+  }
+
+  function formatBytes(bytes) {
+    if (bytes == null || bytes === 0) return "0 B";
+    var units = ["B", "KB", "MB", "GB"];
+    var exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    var val = bytes / Math.pow(1024, exp);
+    return val.toFixed(exp === 0 ? 0 : 1) + " " + units[exp];
+  }
+})();
+</script>
+
+</body>
+</html>

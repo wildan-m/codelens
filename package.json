@@ -1,0 +1,26 @@
+{
+  "name": "codelens",
+  "version": "1.0.0",
+  "description": "Local codebase intelligence tool with contextual search and LLM-powered Q&A",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js serve",
+    "scan": "node src/index.js scan",
+    "search": "node src/index.js search"
+  },
+  "keywords": [
+    "codebase",
+    "indexer",
+    "search",
+    "llm",
+    "context",
+    "sqlite",
+    "full-text-search"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "better-sqlite3": "^11.7.0",
+    "express": "^4.21.0"
+  }
+}
